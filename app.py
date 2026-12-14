@@ -720,7 +720,7 @@ def get_user_availability_cached(
 def save_availability_rows_verified(
     room_id: str, user_id: str, rows: list[dict[str, Any]], batch_size: int = 100
 ) -> tuple[int, list[tuple[str, str]]]:
-    """Upsert in small batches, fall back per cell, then verify against the DB."""
+    """Upsert in batches, retry failed batches in smaller groups, then verify."""
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         key = (str(row["date"]), str(row["time"])[:5])
@@ -735,6 +735,10 @@ def save_availability_rows_verified(
         return 0, []
 
     row_items = list(unique.items())
+    fallback_batch_size = min(20, max(1, batch_size // 5))
+
+    # A failed large request is retried in small batches, not as one HTTP call
+    # per cell. The final read-back identifies any cells that remain missing.
     for start_index in range(0, len(row_items), batch_size):
         batch = [row for _, row in row_items[start_index:start_index + batch_size]]
         try:
@@ -742,16 +746,16 @@ def save_availability_rows_verified(
                 batch, on_conflict="room_id,user_id,date,time"
             ).execute()
         except Exception:
-            # A failed bulk request should not silently drop the whole stroke.
-            # Retry each cell separately so one problematic request cannot hide
-            # which individual slots failed.
-            for row in batch:
+            for retry_start in range(0, len(batch), fallback_batch_size):
+                retry_batch = batch[retry_start:retry_start + fallback_batch_size]
                 try:
                     SUPABASE.table("availability").upsert(
-                        row, on_conflict="room_id,user_id,date,time"
+                        retry_batch, on_conflict="room_id,user_id,date,time"
                     ).execute()
                 except Exception:
-                    pass
+                    # Keep checking other batches; the verification query below
+                    # will report precisely which cells still need another retry.
+                    continue
 
     first_date = date.fromisoformat(min(key[0] for key in unique))
     last_date = date.fromisoformat(max(key[0] for key in unique))
@@ -759,19 +763,21 @@ def save_availability_rows_verified(
     stored = {(str(row["date"]), str(row["time"])[:5]): row["status"] for row in stored_rows}
     missing = [key for key, row in unique.items() if stored.get(key) != row["status"]]
 
-    # Repair any slot that was not visible in the confirmation read, then read
-    # once more. A cell is not painted in the UI until this final read confirms it.
-    for key in missing:
-        try:
-            SUPABASE.table("availability").upsert(
-                unique[key], on_conflict="room_id,user_id,date,time"
-            ).execute()
-        except Exception:
-            pass
+    # Repair only the cells confirmed missing, again in bounded batches.
     if missing:
+        repair_rows = [unique[key] for key in missing]
+        for start_index in range(0, len(repair_rows), fallback_batch_size):
+            retry_batch = repair_rows[start_index:start_index + fallback_batch_size]
+            try:
+                SUPABASE.table("availability").upsert(
+                    retry_batch, on_conflict="room_id,user_id,date,time"
+                ).execute()
+            except Exception:
+                continue
         stored_rows = get_user_availability(room_id, user_id, first_date, last_date)
         stored = {(str(row["date"]), str(row["time"])[:5]): row["status"] for row in stored_rows}
         missing = [key for key, row in unique.items() if stored.get(key) != row["status"]]
+
     _merge_verified_user_rows_into_availability_cache(
         room_id, user_id, first_date, last_date, stored_rows
     )
@@ -782,6 +788,8 @@ def delete_availability_slots_verified(
     room_id: str, user_id: str, slots_by_date: dict[str, set[str]], batch_size: int = 40
 ) -> list[tuple[str, str]]:
     targets = {(d, t) for d, times in slots_by_date.items() for t in times}
+    fallback_batch_size = min(10, max(1, batch_size // 4))
+
     for date_text, slots in slots_by_date.items():
         ordered = sorted(slots)
         for offset in range(0, len(ordered), batch_size):
@@ -791,31 +799,50 @@ def delete_availability_slots_verified(
                     "room_id", room_id
                 ).eq("user_id", user_id).eq("date", date_text).in_("time", chunk).execute()
             except Exception:
-                for slot in chunk:
+                # Retry a failed delete in small groups instead of issuing one
+                # network request for every time slot.
+                for retry_start in range(0, len(chunk), fallback_batch_size):
+                    retry_chunk = chunk[retry_start:retry_start + fallback_batch_size]
                     try:
-                        clear_slot(room_id, user_id, date.fromisoformat(date_text), time_to_minute(slot))
+                        SUPABASE.table("availability").delete().eq(
+                            "room_id", room_id
+                        ).eq("user_id", user_id).eq("date", date_text).in_(
+                            "time", retry_chunk
+                        ).execute()
                     except Exception:
-                        pass
+                        continue
+
     if not targets:
         return []
+
     first_date = date.fromisoformat(min(d for d, _ in targets))
     last_date = date.fromisoformat(max(d for d, _ in targets))
     stored_rows = get_user_availability(room_id, user_id, first_date, last_date)
     still_present = {
         (str(row["date"]), str(row["time"])[:5]) for row in stored_rows
     } & targets
-    for date_text, slot in still_present:
-        try:
-            clear_slot(room_id, user_id, date.fromisoformat(date_text), time_to_minute(slot))
-        except Exception:
-            pass
+
     if still_present:
+        retry_by_date: dict[str, list[str]] = {}
+        for date_text, slot in still_present:
+            retry_by_date.setdefault(date_text, []).append(slot)
+        for date_text, slots in retry_by_date.items():
+            ordered = sorted(set(slots))
+            for offset in range(0, len(ordered), fallback_batch_size):
+                retry_chunk = ordered[offset:offset + fallback_batch_size]
+                try:
+                    SUPABASE.table("availability").delete().eq(
+                        "room_id", room_id
+                    ).eq("user_id", user_id).eq("date", date_text).in_(
+                        "time", retry_chunk
+                    ).execute()
+                except Exception:
+                    continue
         stored_rows = get_user_availability(room_id, user_id, first_date, last_date)
         still_present = {
             (str(row["date"]), str(row["time"])[:5]) for row in stored_rows
         } & targets
-    else:
-        stored_rows = get_user_availability(room_id, user_id, first_date, last_date)
+
     _merge_verified_user_rows_into_availability_cache(
         room_id, user_id, first_date, last_date, stored_rows
     )
@@ -975,6 +1002,12 @@ def render_readonly_grid(dates, minutes, windows, statuses, titles=None) -> None
     """ + f'<div class="grid-wrap"><table class="grid"><thead><tr><th class="time">시간</th>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>', unsafe_allow_html=True)
 
 def render_schedule_component(room, user_id, dates, minutes, windows, statuses, selected_status, editable=True, key="schedule", reset_token=0, cell_colors=None, cell_details=None):
+    """Render the timetable and persist one durable browser-queued change batch.
+
+    The browser owns a localStorage outbox. Each delivery carries a fresh
+    delivery_id while event_id remains stable for diagnosis. Re-delivery after
+    refresh is safe because upserts/deletes are idempotent.
+    """
     blocked = {
         f"{d.isoformat()}|{minute_to_time(m)}"
         for d in dates
@@ -982,9 +1015,6 @@ def render_schedule_component(room, user_id, dates, minutes, windows, statuses, 
         if is_unavailable(minute_to_time(m), windows, d)
     }
 
-    # Keep the component's optimistic paint in the browser while Python writes
-    # to Supabase. The browser clears that temporary layer only after this run
-    # returns a matching acknowledgement with freshly-read server data.
     hidden = set()
     for d in dates:
         visible = compact_visible_minutes_for_date(windows, d)
@@ -1001,9 +1031,11 @@ def render_schedule_component(room, user_id, dates, minutes, windows, statuses, 
         if dates and all(f"{d.isoformat()}|{minute_to_time(minute)}" in hidden for d in dates)
     ]
 
-    event_state_key = f"_last_schedule_event_{key}"
+    event_state_key = f"_last_schedule_delivery_{key}"
     ack_state_key = f"_schedule_save_ack_{key}"
+    external_command_key = f"_schedule_external_command_{room['id']}"
     save_ack = st.session_state.get(ack_state_key) if editable else None
+    external_command = st.session_state.get(external_command_key) if editable else None
 
     result = SCHEDULE_COMPONENT(
         dates=[d.isoformat() for d in dates],
@@ -1025,137 +1057,154 @@ def render_schedule_component(room, user_id, dates, minutes, windows, statuses, 
         editable=editable,
         reset_token=reset_token,
         optimistic_ack=save_ack,
+        storage_scope=f"{user_id}:{room['id']}",
+        auto_save_default=True,
+        external_command=external_command,
         key=key,
         default=None,
     )
 
-    # The acknowledgement is included in the component arguments above; it
-    # can now be removed from session state so it is delivered only once.
+    # Deliver each acknowledgement only once to the iframe.
     if save_ack is not None:
         st.session_state.pop(ack_state_key, None)
 
-    if not (
-        editable
-        and result
-        and result.get("action") == "paint"
-        and result.get("event_id")
-        and result.get("event_id") != st.session_state.get(event_state_key)
-    ):
+    if not editable or not result:
         return
 
-    status = result.get("status") or selected_status
-    rows_to_upsert: list[dict[str, Any]] = []
-    clear_by_date: dict[str, set[str]] = {}
+    action = result.get("action")
+    if action != "paint" or not result.get("event_id"):
+        return
 
-    for cell in result.get("cells") or []:
+    delivery_id = str(result.get("delivery_id") or result.get("event_id"))
+    if delivery_id == str(st.session_state.get(event_state_key) or ""):
+        return
+
+    # New clients send a per-cell changes array (needed for a manual save that
+    # may contain several colors). Older event payloads remain compatible.
+    raw_changes = result.get("changes")
+    if not isinstance(raw_changes, list):
+        fallback_status = result.get("status") or selected_status
+        raw_changes = [
+            {**cell, "status": fallback_status}
+            for cell in (result.get("cells") or [])
+        ]
+
+    # Last value wins for duplicate cells in one batch.
+    normalized_changes: dict[tuple[str, str], str] = {}
+    for change in raw_changes:
+        if not isinstance(change, dict):
+            continue
         try:
-            selected_date = date.fromisoformat(str(cell["date"]))
-            time_text = str(cell["minute"])
+            selected_date = date.fromisoformat(str(change["date"]))
+            time_text = str(change["minute"])
             if ":" in time_text:
                 hour_text, minute_text = time_text.split(":", 1)
                 minute = int(hour_text) * 60 + int(minute_text)
             else:
                 minute = int(time_text)
+            status = str(change.get("status") or "")
         except (KeyError, TypeError, ValueError):
             continue
 
         if not 0 <= minute < 1440 or minute % 15 != 0:
             continue
+        if status not in STATUS_OPTIONS and status != CLEAR_STATUS:
+            continue
         slot = minute_to_time(minute)
         if is_unavailable(slot, windows, selected_date):
             continue
+        normalized_changes[(selected_date.isoformat(), slot)] = status
 
+    rows_to_upsert: list[dict[str, Any]] = []
+    clear_by_date: dict[str, set[str]] = {}
+    for (date_text, slot), status in normalized_changes.items():
         if status == CLEAR_STATUS:
-            clear_by_date.setdefault(selected_date.isoformat(), set()).add(slot)
-        elif status in STATUS_OPTIONS:
+            clear_by_date.setdefault(date_text, set()).add(slot)
+        else:
             rows_to_upsert.append({
                 "room_id": room["id"],
                 "user_id": user_id,
-                "date": selected_date.isoformat(),
+                "date": date_text,
                 "time": slot,
                 "status": status,
             })
 
-    affected = {
-        (str(row["date"]), str(row["time"])[:5]) for row in rows_to_upsert
-    }
-    affected.update(
-        (date_text, slot)
-        for date_text, times in clear_by_date.items()
-        for slot in times
-    )
-    if not affected:
-        event_id = str(result["event_id"])
-        st.session_state[event_state_key] = event_id
-        st.session_state[ack_state_key] = {
-            "event_id": event_id,
-            "failed_cells": [],
-            "error": False,
-        }
-        st.rerun()
-        return
-
-    # Persist each operation independently. If only part of a drag fails, the
-    # next run reloads the actual database state: committed cells remain and
-    # uncommitted cells naturally revert to their prior server values.
+    affected = set(normalized_changes)
+    attempt = max(1, int(result.get("attempt") or 1))
+    max_attempts = 3
     failed_cells: set[tuple[str, str]] = set()
     failure_details: list[str] = []
+    verification_unknown = False
 
-    with st.spinner("서버에 일정을 저장하고 있어요"):
-        if rows_to_upsert:
-            try:
-                _, missing = save_availability_rows_verified(
-                    room["id"], user_id, rows_to_upsert, batch_size=100
-                )
-                failed_cells.update((str(d), str(t)[:5]) for d, t in missing)
-            except Exception as exc:
-                failed_cells.update(
-                    (str(row["date"]), str(row["time"])[:5]) for row in rows_to_upsert
-                )
-                failure_details.append(f"일정 저장 오류: {exc}")
+    # The component is still responsive while this server run performs the
+    # write. New strokes are immediately painted and safely appended to the
+    # browser's durable outbox; only the outbox head is delivered at a time.
+    if rows_to_upsert:
+        try:
+            _, missing = save_availability_rows_verified(
+                room["id"], user_id, rows_to_upsert, batch_size=100
+            )
+            failed_cells.update((str(d), str(t)[:5]) for d, t in missing)
+        except Exception as exc:
+            verification_unknown = True
+            failed_cells.update(
+                (str(row["date"]), str(row["time"])[:5]) for row in rows_to_upsert
+            )
+            invalidate_availability_cache(room["id"])
+            failure_details.append(f"일정 저장/확인 오류: {exc}")
 
-        if clear_by_date:
-            try:
-                failed_deletes = delete_availability_slots_verified(
-                    room["id"], user_id, clear_by_date, batch_size=40
-                )
-                failed_cells.update((str(d), str(t)[:5]) for d, t in failed_deletes)
-            except Exception as exc:
-                failed_cells.update(
-                    (date_text, slot)
-                    for date_text, times in clear_by_date.items()
-                    for slot in times
-                )
-                failure_details.append(f"일정 삭제 오류: {exc}")
+    if clear_by_date:
+        try:
+            failed_deletes = delete_availability_slots_verified(
+                room["id"], user_id, clear_by_date, batch_size=40
+            )
+            failed_cells.update((str(d), str(t)[:5]) for d, t in failed_deletes)
+        except Exception as exc:
+            verification_unknown = True
+            failed_cells.update(
+                (date_text, slot)
+                for date_text, times in clear_by_date.items()
+                for slot in times
+            )
+            invalidate_availability_cache(room["id"])
+            failure_details.append(f"일정 삭제/확인 오류: {exc}")
 
-    # The next run reads the latest committed rows before sending this ack.
-    # The iframe then removes its optimistic layer and paints only DB state.
+    has_error = bool(failed_cells or failure_details)
+    retryable = has_error and attempt < max_attempts
     event_id = str(result["event_id"])
-    st.session_state[event_state_key] = event_id
+    st.session_state[event_state_key] = delivery_id
     st.session_state[ack_state_key] = {
         "event_id": event_id,
+        "delivery_id": delivery_id,
         "failed_cells": [[d, t] for d, t in sorted(failed_cells)],
-        "error": bool(failed_cells or failure_details),
+        "error": has_error,
+        "retryable": retryable,
+        "attempt": attempt,
     }
 
-    changed_count = len(affected)
-    if failed_cells or failure_details:
+    # Do not report success while a retry is still scheduled. A final failure
+    # is shown only after the browser's bounded retry policy is exhausted.
+    if has_error and not retryable:
         count = len(failed_cells)
         detail = " / ".join(failure_details)
-        if count:
+        if count and verification_unknown:
+            message = (
+                f"{count:,}칸의 저장 결과를 확인하지 못했어요. 서버에서 다시 확인한 상태로 화면을 갱신했어요."
+            )
+            if detail:
+                message += f" ({detail})"
+        elif count:
             message = (
                 f"서버에 저장되지 않은 {count:,}칸은 기존에 서버에 저장된 상태로 되돌렸어요."
             )
             if detail:
                 message += f" ({detail})"
         else:
-            message = f"저장 결과를 확인하지 못했어요. 서버 상태를 다시 불러왔어요. ({detail})"
+            message = f"저장 결과를 확인하지 못했어요. ({detail or '서버 응답을 확인할 수 없습니다.'})"
         st.session_state[f"_schedule_save_error_{room['id']}"] = message
-    elif changed_count:
-        if status == CLEAR_STATUS:
-            queue_global_toast(f"{changed_count:,}칸의 일정이 서버에서 삭제되었어요.")
-        else:
-            queue_global_toast(f"{changed_count:,}칸의 일정이 서버에 저장되었어요.")
+    elif not has_error and affected:
+        changed_count = len(affected)
+        queue_global_toast(f"{changed_count:,}칸의 일정이 서버에 저장되었어요.")
 
     st.rerun()
 
@@ -1359,31 +1408,41 @@ def show_schedule_input(room, user_id, windows, availability_rows=None):
                     "합주 완전 가능", use_container_width=True,
                     key=f"bulk_yes_{room['id']}"
                 ):
-                    try:
-                        with st.spinner("일정을 서버에 저장하고 있어요"):
-                            written = bulk_set(
-                                room['id'], user_id, dates, minutes, windows,
-                                STATUS_OPTIONS[0], mine
-                            )
-                        queue_global_toast(f"{written:,}칸의 일정이 서버에 저장되었어요.")
+                    changes = [
+                        {"date": selected_date.isoformat(), "minute": minute_to_time(minute),
+                         "status": STATUS_OPTIONS[0]}
+                        for selected_date in dates
+                        for minute in minutes
+                        if not is_unavailable(minute_to_time(minute), windows, selected_date)
+                        and (selected_date.isoformat(), minute_to_time(minute)) not in mine
+                    ]
+                    if changes:
+                        st.session_state[f"_schedule_external_command_{room['id']}"] = {
+                            "id": secrets.token_hex(12), "changes": changes
+                        }
                         st.rerun()
-                    except Exception as exc:
-                        st.error(f"일괄 설정을 저장하지 못했습니다: {exc}")
+                    else:
+                        st.toast("새로 설정할 미선택 시간이 없습니다.")
             with no_col:
                 if st.button(
                     "합주 완전 불가능", use_container_width=True,
                     key=f"bulk_no_{room['id']}"
                 ):
-                    try:
-                        with st.spinner("일정을 서버에 저장하고 있어요"):
-                            written = bulk_set(
-                                room['id'], user_id, dates, minutes, windows,
-                                STATUS_OPTIONS[3], mine
-                            )
-                        queue_global_toast(f"{written:,}칸의 일정이 서버에 저장되었어요.")
+                    changes = [
+                        {"date": selected_date.isoformat(), "minute": minute_to_time(minute),
+                         "status": STATUS_OPTIONS[3]}
+                        for selected_date in dates
+                        for minute in minutes
+                        if not is_unavailable(minute_to_time(minute), windows, selected_date)
+                        and (selected_date.isoformat(), minute_to_time(minute)) not in mine
+                    ]
+                    if changes:
+                        st.session_state[f"_schedule_external_command_{room['id']}"] = {
+                            "id": secrets.token_hex(12), "changes": changes
+                        }
                         st.rerun()
-                    except Exception as exc:
-                        st.error(f"일괄 설정을 저장하지 못했습니다: {exc}")
+                    else:
+                        st.toast("새로 설정할 미선택 시간이 없습니다.")
 
     # 전체 삭제는 원래의 별도 가로 버튼으로 유지한다.
     with clear_col:
